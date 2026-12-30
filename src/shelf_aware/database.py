@@ -405,3 +405,27 @@ class InventoryDAO:
                 except Exception as e:
                     print(e)
                     pass
+
+    def reset_all_locations(self, placeholder: str = "未設定") -> int:
+        """全アイテムの位置情報のみリセットし、賞味期限関連カラムは保持する"""
+        now = datetime.now().isoformat()
+
+        # 1. SQLite: location と updated_at のみ更新（expiry_date 等は維持）
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE items SET location = ?, updated_at = ?",
+                (placeholder, now),
+            )
+            updated_count = cursor.rowcount
+            # ChromaDBを全消去するため、未処理の削除キューもクリア
+            self.conn.execute("DELETE FROM pending_chroma_deletions")
+
+        # 2. ChromaDB: コレクションを削除して空で再作成
+        if self.collection is not None:
+            self.chroma_client.delete_collection(name=CHROMA_COLLECTION_NAME)
+            self.collection = self.chroma_client.get_or_create_collection(
+                name=CHROMA_COLLECTION_NAME,
+                embedding_function=self.embedding_fn,
+            )
+
+        return updated_count
