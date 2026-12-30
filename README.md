@@ -148,3 +148,133 @@ git pull
 docker compose build (Only if code or dependencies changed)
 
 docker compose up -d --force-recreate
+
+## 8\. 賞味期限推定パイプラインの運用メモ
+
+### ステータス (`items.is_estimated`)
+
+| 値 | 表示 | 意味 |
+| --- | --- | --- |
+| 0 | 🕒 未処理 | まだ推定していない |
+| 1 | ✅ 推定済 | 賞味期限を推定できた |
+| 2 | 🚫 対象外 | 食品ではないと判定された |
+| 3 | ⚠️ 失敗 | **推定を実行したが失敗した**（検索ヒットなし / LLMが日数を返さない / 通信エラー等） |
+
+`is_estimated=3` は `last_error` に理由、`attempt_count` に試行回数が記録され、ダッシュボードに表示される。
+「未処理のまま何も起きない」状態を作らないためのステータス。
+
+### 更新の反映方法（`git pull` の後に何をするか）
+
+`src/` と `scripts/` はコンテナへ bind mount されているため、**コード変更だけなら再ビルドは不要**。
+ただし uvicorn / Streamlit は起動時にモジュールを読み込むので、プロセスの再起動は必要。
+
+| 変更されたファイル | 必要なコマンド |
+| --- | --- |
+| `src/**`, `scripts/**` のみ | `docker compose restart rag-api`（`dashboard.py` も変えたなら `docker compose restart dashboard` も） |
+| `Dockerfile` / `pyproject.toml` / `uv.lock` | `docker compose build` → `docker compose up -d` |
+| `docker-compose.yml`（環境変数・command） | `docker compose up -d`（コンテナ再作成で反映） |
+
+注意: `docker compose up -d` は**設定が変わっていないコンテナを再作成しない**ため、
+コードだけを更新したときの `up -d` では新しいコードは読み込まれない（`restart` を使う）。
+どのファイルが変わったかは `git diff --stat HEAD@{1} HEAD` で確認できる。
+
+補足: イメージに `tzdata` は入れていない（入れると apt レイヤが変わり `uv sync` の
+レイヤキャッシュが無効化されて再ビルドが長時間化するため）。JSTは
+「Python側は固定オフセット `+09:00`・コンテナの `TZ` は POSIX形式 `JST-9`」で扱う。
+日本はサマータイムが無いので固定オフセットで正しい。
+
+### ローカルデータ（SQLite）はGit管理外
+
+`data/inventory.db`（と `-wal` / `-shm`）は**端末ごとの実データ**なのでGit管理しない（`.gitignore` 済み）。
+`git pull` で上書きされることはない。新規クローンではDBが無い状態から始まり、初回起動時に
+空のDBが自動作成される。
+
+```bash
+# バックアップ（書き込みが無い状態でコピーする）
+docker compose stop rag-api dashboard
+mkdir -p ~/shelfaware_backup && cp -a data/inventory.db* ~/shelfaware_backup/
+docker compose start rag-api dashboard
+# SQLiteのオンラインバックアップを使う場合
+sqlite3 data/inventory.db ".backup '$HOME/shelfaware_backup/inventory.db'"
+```
+
+過去のコミットで既にGit管理に入ってしまっている端末での**一度だけの作業**
+（`--cached` なので作業ツリーのDBは消えない）:
+
+```bash
+git rm --cached data/inventory.db data/inventory.db-shm data/inventory.db-wal
+git commit -m "chore: ローカルDBをGit管理から外す"   # pullを確実に通すためコミットまで行う
+git pull
+```
+
+注意: `git checkout -- data/` や `git stash` で `data/` を触ると、古いスナップショットで
+実データが上書きされる。DBをGitで戻さないこと。
+
+### 期間の単位はLLMに換算させない
+
+LLMには検索結果の表記を**そのまま**（`"2年"`, `"半年"`, `"1ヶ月"`）出力させ、日数への換算は
+コード側 (`estimation.py`) で行う。小型モデルは「2年」を `2` と出力しがちで、それを日数として
+扱うと **2日** になり誤った「期限切れ」警告が出るため。
+
+- 単位を落とした数値は、同じ数値が「n年」「nヶ月」「n週間」として応答中に現れていれば
+  その単位で解釈し直す（例: `extracted_days=[0, 2]` + reason「未開封で2年」→ 730日）
+- 単位の根拠が無い小さい数値は、表記そのままを求めて1回だけ聞き直す
+- それでも単位が確定しない場合は日数として扱い、警告ログとLangfuseの `unitless_days` に残す
+
+### 食品判定（「食べ物なのに対象外になる」を防ぐ）
+
+1. 語尾が `豆腐` `塩` `酢` `料理酒` `ソース` など既知の食べ物 → **LLMに聞かずに food**（辞書）
+2. LLMには **JSON**（`{"is_food": true}`）で答えさせる
+   （以前は「non-food という語が含まれるか」で判定していたため、小型モデルが
+    「『food』または『non-food』の一単語で」という制約文を復唱しただけで誤判定していた）
+3. 非食品と判定されたら **別の聞き方（はい/いいえ）で確認**し、2回とも非食品のときだけ
+   「対象外」にする。判定が割れた場合は食べ物として扱う（見逃しより誤除外を避ける）
+
+誤って「🚫 対象外」になったアイテムは、ダッシュボードでステータスを「🕒 未処理」に戻すと
+再推定の対象になります。
+
+### 登録日・更新日・賞味期限の関係
+
+| 表示 | カラム | 意味 |
+| --- | --- | --- |
+| 登録日 | `created_at` | 最初に登録した日時（再登録しても変わらない） |
+| 更新日 | `updated_at` | 最後に内容が変わった日時 |
+| 賞味期限 | `expiry_date` | 「登録（再登録）した日 + 推定した日数」 |
+
+同じ名前で再登録すると**新しく買った在庫**として扱い、賞味期限を推定し直す（古い期限を
+残すと「登録日より前に賞味期限がくる」状態になるため）。単に場所を移しただけの場合は、
+ダッシュボードで賞味期限を直接編集してください。
+
+なお、ダッシュボードの保存は全行に対して更新をかけるため、**値が変わっていない行の
+`updated_at` は書き換えない**ようにしてある（以前は保存のたびに全行の登録日が動いていた）。
+
+### 日次バックフィル
+
+未処理(0)と失敗(3)のアイテムを毎日 **3:00 JST** に最大5件まで再推定する（`rag-api` コンテナ内で動作）。
+失敗は `MAX_ESTIMATION_ATTEMPTS`(既定3回) で打ち切るため、無限にAPIを消費しない。
+ダッシュボードでステータスを「🕒 未処理」に戻すと試行回数がリセットされ、再び対象になる。
+
+### 主な環境変数 (`.env` / `docker-compose.yml`)
+
+| 変数 | 既定 | 用途 |
+| --- | --- | --- |
+| `LLM_JSON_MODE` | `auto` | LLMにJSON出力を強制する。`off` で無効化（Piで生成が遅い場合など） |
+| `BACKFILL_HOUR` | `3` | バックフィル実行時刻(JST) |
+| `MAX_ESTIMATION_ATTEMPTS` | `3` | 失敗アイテムの再試行上限 |
+| `LLM_CTX_SIZE` | `8192` | llama-server のコンテキスト長（`--parallel` で分割される） |
+| `LLM_PARALLEL` | `2` | llama-server の並列スロット数 |
+| `TZ` | `JST-9` | コンテナのタイムゾーン。POSIX形式なのでイメージに tzdata を入れる必要がない（`Asia/Tokyo` でも動くが、その場合は tzdata が必要） |
+
+### 失敗時の調査
+
+```bash
+# LLMの生出力とfinish_reason（JSONが壊れていないか）
+docker compose logs rag-api | grep -E "LLM_RAW|LLM出力が利用不可|Estimation FAILED"
+
+# どのアイテムが失敗しているか
+sqlite3 data/inventory.db "SELECT id,is_estimated,attempt_count,last_error FROM items WHERE is_estimated=3;"
+
+# 手動で再推定したい場合
+docker compose exec rag-api uv run python scripts/manual_backfill.py
+```
+
