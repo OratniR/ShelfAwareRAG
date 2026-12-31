@@ -124,6 +124,42 @@ docker compose up -d --build
 
 ---
 
+## Usage Guide (After Opening `https://<TS_DOMAIN>`)
+
+### Step 1: Open on Smartphone & Install PWA
+1. With Tailscale enabled on your iPhone, open `https://<TS_DOMAIN>` in Safari.
+2. Tap **Share → Add to Home Screen** to launch ShelfAware as a full-screen standalone app.
+3. Use the bottom bar to switch between **`📦 Inventory`**, **`🔍 Search`**, **`📷 Capture`**, **`🏠 Spatial Map`**, and **`⚙️ Settings`**.
+
+### Step 2: Import Your Floor Plan
+1. Open the **`🏠 Spatial Map`** tab.
+2. Tap **`Upload Floor Plan`** (`図面読込`) at the top right and select your home's floor plan image (PNG/JPEG/HEIC) or PDF.
+3. When `VLM_API_KEY` is configured, the free VLM extracts room polygons onto the 2D canvas automatically. Otherwise (or to draw manually), the image is placed as a background trace layer and you can add rooms with **`+ Room`** (`＋ 部屋`).
+
+### Step 3: Place Rooms & Furniture in 2D and Explore in 3D
+1. Make sure the top-left toggle is set to **`2D Edit`** (`2D編集`).
+2. Use the **`Trace Opacity`** (`図面透過`) slider to adjust the background floor plan visibility while aligning rooms.
+3. Drag rooms into position and tap a room to select it.
+4. Tap furniture stamps in the toolbar (**Fridge**, **Shelf**, **Drawer**, **Closet**, **Desk**, **Box**) to drop furniture into the selected room, then drag each piece to its exact position. Default shelf/drawer compartments are created automatically on save.
+5. Tap the green **`Save`** (`保存`) button, then switch the top-left toggle to **`3D Space`** (`3D空間`) to orbit and zoom around your extruded 3D Home Digital Twin.
+
+### Step 4: Register Items via Photo & Add Manual Annotations
+1. Tap the center **`📷 Capture`** (`写真登録`) button (or tap a furniture piece on the 2D/3D map and tap **`Capture`** to pre-select that location).
+2. Choose **`AI Auto-Detect (Free VLM)`** or **`🔒 Local-Only (No Cloud Upload)`** for sensitive items, then take or choose a photo.
+3. **Pre-Upload Privacy Review**: Optionally drag black rectangles over private text (mail addresses, prescriptions) to redact them before uploading.
+4. **Review, Fix & Annotate**:
+   - Confirm the **`Room / Furniture / Compartment`** dropdowns.
+   - Edit item names, quantities, or OCR expiry dates, or remove unwanted detections.
+   - Tap **`+ Tap to Add Pin`** to manually pin missed items directly on the photo.
+   - Switch to **`🏷️ Drag to Label Box/Zone`** to draw a labeled box over opaque storage containers (e.g., *"Winter Cables Box"*); these handwritten labels become fully searchable too.
+5. Tap **`Save to Digital Twin`** to commit.
+
+### Step 5: Visual Search & Out-of-Home Grocery Checks
+- **Visual Search (`🔍 Search` tab)**: Search by short 1–2 char names, visual attributes, handwritten box labels, or a camera photo. Tap **`View in 2D/3D Space`** to highlight the furniture and exact **shelf height tier** in 3D, or **`Show Photo Pin`** to view the glowing bounding box on the real shelf snapshot.
+- **Out-of-Home Inventory (`📦 Inventory` tab)**: Over 4G/5G (Tailscale), the app opens directly into the lightweight inventory view (no 3D download) for instant expiry alerts, `[-][+]` quantity steppers, and 1-tap consume (automatically synced to your Notion shopping list).
+
+---
+
 ## Migration & Operations
 
 - **Lossless v1.0 → v2.0 Migration**: On first boot with an existing v1 `data/inventory.db`, ShelfAware automatically creates an online backup in `data/backups/inventory_v1_pre_migration_*.db` and migrates every item (preserving expiry dates, statuses, and timestamps) into the UUID-backed v2 schema.

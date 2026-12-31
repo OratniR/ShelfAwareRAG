@@ -4,6 +4,7 @@ const apiOrigin = process.env.API_INTERNAL_URL || "http://127.0.0.1:8000";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  transpilePackages: ["three"],
   images: {
     unoptimized: true,
   },

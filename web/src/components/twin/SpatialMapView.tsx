@@ -6,6 +6,7 @@ import { Box, Camera, Layers, Plus, Save, Upload } from "lucide-react";
 import { fetchHomeTree, fetchJob, saveFloorLayout, searchInventory, uploadFloorplanJob } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import type { FloorNode, FurnitureNode, RoomNode, SearchHit } from "@/lib/types";
+import SpatialErrorBoundary from "./SpatialErrorBoundary";
 
 const FloorPlan2DEditor = dynamic(() => import("./FloorPlan2DEditor"), {
   ssr: false,
@@ -38,7 +39,8 @@ export default function SpatialMapView() {
     setActiveTab,
   } = useAppStore();
 
-  const [viewMode, setViewMode] = useState<"2d" | "3d">("3d");
+  const [viewMode, setViewMode] = useState<"2d" | "3d">("2d");
+  const [modeInitialized, setModeInitialized] = useState(false);
   const [activeFloorIdx, setActiveFloorIdx] = useState(0);
   const [traceOpacity, setTraceOpacity] = useState(0.45);
   const [dirty, setDirty] = useState(false);
@@ -48,9 +50,23 @@ export default function SpatialMapView() {
   const fpInputRef = useRef<HTMLInputElement>(null);
 
   const loadTree = useCallback(async () => {
-    const tree = await fetchHomeTree();
-    setHomeTree(tree);
-  }, [setHomeTree]);
+    try {
+      const tree = await fetchHomeTree();
+      setHomeTree(tree);
+      if (!modeInitialized) {
+        const firstFloor = tree.floors[0];
+        if (firstFloor && firstFloor.rooms.length > 0) {
+          setViewMode("3d");
+        } else {
+          setViewMode("2d");
+          setStatusMsg("まずは「図面読込」または「＋ 部屋」で間取りを作成してください。");
+        }
+        setModeInitialized(true);
+      }
+    } catch (e) {
+      setStatusMsg(`空間データの取得に失敗しました: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [modeInitialized, setHomeTree]);
 
   useEffect(() => {
     loadTree();
@@ -294,51 +310,53 @@ export default function SpatialMapView() {
       {/* Main Spatial Canvas */}
       <div className="relative flex-1">
         {floor ? (
-          viewMode === "2d" ? (
-            <FloorPlan2DEditor
-              floor={floor}
-              selectedRoomId={selectedRoomId}
-              selectedFurnitureId={selectedFurnitureId}
-              traceOpacity={traceOpacity}
-              onSelectRoom={(rid) => setSelection(rid, null)}
-              onSelectFurniture={(rid, fid) => setSelection(rid, fid)}
-              onMoveFurniture={(rid, fid, x_m, y_m) =>
-                updateFloorLocal((fl) => ({
-                  ...fl,
-                  rooms: fl.rooms.map((r) =>
-                    r.id === rid
-                      ? { ...r, furniture: r.furniture.map((f) => (f.id === fid ? { ...f, x_m, y_m } : f)) }
-                      : r
-                  ),
-                }))
-              }
-              onMoveRoom={(rid, dx, dy) =>
-                updateFloorLocal((fl) => ({
-                  ...fl,
-                  rooms: fl.rooms.map((r) =>
-                    r.id === rid
-                      ? {
-                          ...r,
-                          polygon: r.polygon.map(([px, py]) => [Number((px + dx).toFixed(2)), Number((py + dy).toFixed(2))]),
-                          furniture: r.furniture.map((f) => ({
-                            ...f,
-                            x_m: Number((f.x_m + dx).toFixed(2)),
-                            y_m: Number((f.y_m + dy).toFixed(2)),
-                          })),
-                        }
-                      : r
-                  ),
-                }))
-              }
-            />
-          ) : (
-            <Home3DViewer
-              floor={floor}
-              selectedFurnitureId={selectedFurnitureId}
-              highlightedZRatio={focusedHit?.comp_z_ratio ?? null}
-              onSelectFurniture={(rid, fid) => setSelection(rid, fid)}
-            />
-          )
+          <SpatialErrorBoundary resetKey={`${viewMode}-${floor.id}`} onFallbackTo2D={() => setViewMode("2d")}>
+            {viewMode === "2d" ? (
+              <FloorPlan2DEditor
+                floor={floor}
+                selectedRoomId={selectedRoomId}
+                selectedFurnitureId={selectedFurnitureId}
+                traceOpacity={traceOpacity}
+                onSelectRoom={(rid) => setSelection(rid, null)}
+                onSelectFurniture={(rid, fid) => setSelection(rid, fid)}
+                onMoveFurniture={(rid, fid, x_m, y_m) =>
+                  updateFloorLocal((fl) => ({
+                    ...fl,
+                    rooms: fl.rooms.map((r) =>
+                      r.id === rid
+                        ? { ...r, furniture: r.furniture.map((f) => (f.id === fid ? { ...f, x_m, y_m } : f)) }
+                        : r
+                    ),
+                  }))
+                }
+                onMoveRoom={(rid, dx, dy) =>
+                  updateFloorLocal((fl) => ({
+                    ...fl,
+                    rooms: fl.rooms.map((r) =>
+                      r.id === rid
+                        ? {
+                            ...r,
+                            polygon: r.polygon.map(([px, py]) => [Number((px + dx).toFixed(2)), Number((py + dy).toFixed(2))]),
+                            furniture: r.furniture.map((f) => ({
+                              ...f,
+                              x_m: Number((f.x_m + dx).toFixed(2)),
+                              y_m: Number((f.y_m + dy).toFixed(2)),
+                            })),
+                          }
+                        : r
+                    ),
+                  }))
+                }
+              />
+            ) : (
+              <Home3DViewer
+                floor={floor}
+                selectedFurnitureId={selectedFurnitureId}
+                highlightedZRatio={focusedHit?.comp_z_ratio ?? null}
+                onSelectFurniture={(rid, fid) => setSelection(rid, fid)}
+              />
+            )}
+          </SpatialErrorBoundary>
         ) : (
           <div className="flex h-full items-center justify-center text-sm text-slate-400">空間データを読み込み中...</div>
         )}
