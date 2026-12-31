@@ -54,29 +54,30 @@ services:
       target: llm
     container_name: llm-server
     command:
-      - "llama-server"
-      - "--host"
-      - "0.0.0.0"
-      - "--port"
-      - "8001"
-      - "--model"
-      - "/models/${MODEL_FILENAME:-gemma-2-2b-jpn-it-Q4_K_M.gguf}"
-      - "--ctx-size"
-      - "${LLM_CTX_SIZE:-4096}"
-      - "--n-gpu-layers"
-      - "0"
-      - "--threads"
-      - "4"
-      - "--parallel"
-      - "${LLM_PARALLEL:-1}"
-      - "--flash-attn"
-      - "on"
-      - "--cache-type-k"
-      - "q4_0"
-      - "--cache-type-v"
-      - "q4_0"
-      - "--chat-template-kwargs"
-      - "{\"enable_thinking\":false}"
+      - "sh"
+      - "-c"
+      - |
+        if llama-server --flash-attn on --version >/dev/null 2>&1; then
+          FA_ARGS="--flash-attn on"
+        else
+          FA_ARGS="--flash-attn"
+        fi
+        if llama-server --chat-template-kwargs '{"enable_thinking":false}' --version >/dev/null 2>&1; then
+          set -- --chat-template-kwargs '{"enable_thinking":false}'
+        else
+          set --
+        fi
+        exec llama-server \
+          --host 0.0.0.0 \
+          --port 8001 \
+          --model "/models/${MODEL_FILENAME:-gemma-2-2b-jpn-it-Q4_K_M.gguf}" \
+          --ctx-size "${LLM_CTX_SIZE:-4096}" \
+          --threads 4 \
+          --parallel "${LLM_PARALLEL:-1}" \
+          $$FA_ARGS \
+          --cache-type-k q4_0 \
+          --cache-type-v q4_0 \
+          "$$@"
     volumes:
       - ./data/models:/models:ro
     restart: unless-stopped
