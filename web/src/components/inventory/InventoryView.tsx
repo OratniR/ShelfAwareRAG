@@ -1,17 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, MapPin, Minus, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, MapPin, Minus, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   adjustItemQuantity,
   createManualItem,
   deleteItem,
   fetchInventorySummary,
-  patchItem,
   searchInventory,
 } from "@/lib/api";
 import { useAppStore } from "@/lib/store";
 import type { SummaryItem } from "@/lib/types";
+import ItemEditModal from "./ItemEditModal";
 
 export default function InventoryView() {
   const { jumpToVisualLocation } = useAppStore();
@@ -25,8 +25,7 @@ export default function InventoryView() {
   const [newLoc, setNewLoc] = useState("");
   const [newExpiry, setNewExpiry] = useState("");
   const [newKind, setNewKind] = useState<"best_before" | "use_by">("best_before");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editExpiry, setEditExpiry] = useState("");
+  const [editingItem, setEditingItem] = useState<SummaryItem | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -68,16 +67,6 @@ export default function InventoryView() {
     setNewLoc("");
     setNewExpiry("");
     setQuickAddOpen(false);
-    await load();
-  };
-
-  const handleSaveExpiry = async (item: SummaryItem) => {
-    await patchItem(item.id, {
-      expected_version: item.version,
-      expiry_date: editExpiry || null,
-      is_estimated: editExpiry ? 4 : 0,
-    });
-    setEditingId(null);
     await load();
   };
 
@@ -288,32 +277,12 @@ export default function InventoryView() {
                   <span className="truncate">{it.location_path}</span>
                 </button>
 
-                {editingId === it.id ? (
-                  <div className="mt-2 flex items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={editExpiry}
-                      onChange={(e) => setEditExpiry(e.target.value)}
-                      className="rounded-md border border-slate-600 bg-slate-800 px-2 py-1 text-xs text-white"
-                    />
-                    <button
-                      onClick={() => handleSaveExpiry(it)}
-                      className="rounded-md bg-emerald-500 p-1.5 text-slate-950"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => {
-                      setEditingId(it.id);
-                      setEditExpiry(it.expiry_date || "");
-                    }}
-                    className="mt-1 text-[11px] text-slate-500 underline"
-                  >
-                    期限編集
-                  </button>
-                )}
+                <button
+                  onClick={() => setEditingItem(it)}
+                  className="mt-1 inline-flex items-center gap-1 text-[11px] text-slate-400 underline"
+                >
+                  <Pencil className="h-3 w-3" /> 編集・場所割当
+                </button>
               </div>
 
               {/* Quantity Stepper + Consume */}
@@ -347,6 +316,14 @@ export default function InventoryView() {
             </div>
           ))}
         </div>
+      )}
+
+      {editingItem && (
+        <ItemEditModal
+          item={editingItem}
+          onSaved={load}
+          onClose={() => setEditingItem(null)}
+        />
       )}
     </div>
   );

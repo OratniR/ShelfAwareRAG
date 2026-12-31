@@ -39,6 +39,60 @@ export function saveFloorLayout(
   });
 }
 
+export function createFloorApi(payload: { name: string; level_order: number; width_m?: number; depth_m?: number }) {
+  return apiFetch("/api/v1/spaces/floors", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteFloorApi(floorId: string) {
+  return apiFetch(`/api/v1/spaces/floors/${floorId}`, { method: "DELETE" });
+}
+
+export function createFurnitureApi(payload: {
+  room_id: string;
+  name: string;
+  furniture_type?: string;
+  width_m?: number;
+  depth_m?: number;
+  height_m?: number;
+}) {
+  return apiFetch<{ id: string; name: string; room_id: string; compartments: { id: string; name: string }[] }>(
+    "/api/v1/spaces/furniture",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function createCompartmentApi(payload: {
+  furniture_id: string;
+  name: string;
+  level_index?: number;
+  relative_z_ratio?: number;
+}) {
+  return apiFetch<{ id: string; name: string; furniture_id: string; level_index: number; relative_z_ratio: number }>(
+    "/api/v1/spaces/compartments",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function fetchPhotoDetail(snapshotId: string) {
+  return apiFetch<{
+    snapshot: { id: string; image_url: string; thumb_url: string };
+    items: SearchHit[];
+    annotations: { id: string; label_text: string; geometry: { xmin: number; ymin: number; xmax: number; ymax: number } }[];
+  }>(`/api/v1/photos/${snapshotId}`);
+}
+
 export async function uploadFloorplanJob(
   floorId: string,
   file: File,

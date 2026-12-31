@@ -69,6 +69,54 @@ def test_ping_and_spatial_layout_optimistic_lock(api_client):
     assert stale.status_code == 409
 
 
+def test_compartment_sync_and_spatial_patch_delete(api_client):
+    client, _ = api_client
+    tree = client.get("/api/v1/spaces/tree").json()
+    floor = tree["floors"][0]
+
+    # Create floor 2F and verify cannot delete last floor
+    f2 = client.post("/api/v1/spaces/floors", json={"name": "2F", "level_order": 2}).json()
+    assert client.patch(f"/api/v1/spaces/floors/{f2['id']}", json={"width_m": 12.0}).json()["width_m"] == 12.0
+    assert client.delete(f"/api/v1/spaces/floors/{f2['id']}").status_code == 200
+    assert client.delete(f"/api/v1/spaces/floors/{floor['id']}").status_code == 400
+
+    # Create room + furniture + sync compartments via save_floor_layout
+    room = client.post("/api/v1/spaces/rooms", json={"floor_id": floor["id"], "name": "書斎"}).json()
+    furn = client.post("/api/v1/spaces/furniture", json={"room_id": room["id"], "name": "本棚", "furniture_type": "shelf"}).json()
+    assert len(furn["compartments"]) == 3
+
+    updated_comps = [
+        {"id": furn["compartments"][0]["id"], "name": "下段（重い本）", "level_index": 0, "relative_z_ratio": 0.2},
+        {"name": "新設4段目", "level_index": 1, "relative_z_ratio": 0.8},
+    ]
+    layout_res = client.put(
+        f"/api/v1/spaces/floors/{floor['id']}/layout",
+        json={
+            "expected_version": floor["version"],
+            "rooms": [
+                {
+                    **room,
+                    "furniture": [{**furn, "width_m": 1.2, "rotation_deg": 90.0, "compartments": updated_comps}],
+                }
+            ],
+        },
+    )
+    assert layout_res.status_code == 200
+    synced_furn = layout_res.json()["floors"][0]["rooms"][0]["furniture"][0]
+    assert synced_furn["width_m"] == 1.2
+    assert synced_furn["rotation_deg"] == 90.0
+    assert [c["name"] for c in synced_furn["compartments"]] == ["下段（重い本）", "新設4段目"]
+
+    # Individual PATCH & DELETE
+    comp_id = synced_furn["compartments"][0]["id"]
+    assert client.patch(f"/api/v1/spaces/compartments/{comp_id}", json={"name": "文具段"}).json()["name"] == "文具段"
+    assert client.patch(f"/api/v1/spaces/furniture/{furn['id']}", json={"name": "大型本棚"}).json()["name"] == "大型本棚"
+    assert client.patch(f"/api/v1/spaces/rooms/{room['id']}", json={"name": "ワークルーム"}).json()["name"] == "ワークルーム"
+    assert client.delete(f"/api/v1/spaces/compartments/{comp_id}").status_code == 200
+    assert client.delete(f"/api/v1/spaces/furniture/{furn['id']}").status_code == 200
+    assert client.delete(f"/api/v1/spaces/rooms/{room['id']}").status_code == 200
+
+
 def test_local_only_photo_job_commit_idempotency_and_visual_search(api_client):
     client, _ = api_client
     tree = client.get("/api/v1/spaces/tree").json()

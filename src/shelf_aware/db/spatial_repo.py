@@ -341,6 +341,8 @@ class SpatialRepository:
                                 fid,
                             ),
                         )
+                        if "compartments" in f and isinstance(f["compartments"], list):
+                            self._sync_compartments(fid, f["compartments"], now)
                     else:
                         self.conn.execute(
                             """
@@ -408,6 +410,42 @@ class SpatialRepository:
                             self.conn.execute("DELETE FROM furniture WHERE id = ?", (old_fid,))
 
         return True, self.get_full_home_tree()
+
+    def _sync_compartments(self, furniture_id: str, comps: list[dict[str, Any]], now: str) -> None:
+        kept_ids: set[str] = set()
+        total = max(1, len(comps))
+        for idx, c in enumerate(comps):
+            cid = c.get("id") or f"comp-{uuid.uuid4().hex[:8]}"
+            kept_ids.add(cid)
+            cname = str(c.get("name") or f"{idx + 1}段目").strip() or f"{idx + 1}段目"
+            level_index = int(c.get("level_index", idx))
+            z_ratio = float(c.get("relative_z_ratio", round((idx + 0.5) / total, 3)))
+            exists_c = self.conn.execute("SELECT 1 FROM compartments WHERE id = ?", (cid,)).fetchone()
+            if exists_c:
+                self.conn.execute(
+                    """
+                    UPDATE compartments
+                    SET furniture_id = ?, name = ?, level_index = ?, relative_z_ratio = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (furniture_id, cname, level_index, z_ratio, now, cid),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO compartments (id, furniture_id, name, level_index, relative_z_ratio, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cid, furniture_id, cname, level_index, z_ratio, now, now),
+                )
+
+        existing = [
+            row[0]
+            for row in self.conn.execute("SELECT id FROM compartments WHERE furniture_id = ?", (furniture_id,)).fetchall()
+        ]
+        for old_cid in existing:
+            if old_cid not in kept_ids:
+                self.conn.execute("DELETE FROM compartments WHERE id = ?", (old_cid,))
 
     def _insert_default_compartments(self, furniture_id: str, furniture_type: str, now: str) -> None:
         templates = DEFAULT_COMPARTMENTS.get(furniture_type, DEFAULT_COMPARTMENTS["shelf"])
@@ -547,6 +585,122 @@ class SpatialRepository:
                 (cid, furniture_id, name, level_index, relative_z_ratio, now, now),
             )
         return dict(self.conn.execute("SELECT * FROM compartments WHERE id = ?", (cid,)).fetchone())
+
+    def delete_floor(self, floor_id: str) -> tuple[bool, str]:
+        count = self.conn.execute("SELECT COUNT(*) FROM floors").fetchone()[0]
+        if count <= 1:
+            return False, "cannot_delete_last_floor"
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM floors WHERE id = ?", (floor_id,))
+            return (True, "deleted") if cur.rowcount > 0 else (False, "not_found")
+
+    def update_room(self, room_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if not row:
+            return None
+        cur = dict(row)
+        now = _now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE rooms
+                SET name = ?, room_type = ?, aliases_json = ?, polygon_json = ?,
+                    wall_height_m = ?, color_hex = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(updates.get("name", cur["name"])).strip() or cur["name"],
+                    updates.get("room_type", cur["room_type"]),
+                    json.dumps(updates["aliases"], ensure_ascii=False)
+                    if "aliases" in updates
+                    else cur["aliases_json"],
+                    json.dumps(updates["polygon"]) if "polygon" in updates else cur["polygon_json"],
+                    float(updates.get("wall_height_m", cur["wall_height_m"])),
+                    updates.get("color_hex", cur["color_hex"]),
+                    now,
+                    room_id,
+                ),
+            )
+        out = dict(self.conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone())
+        out["aliases"] = parse_json_list(out.pop("aliases_json"))
+        out["polygon"] = parse_json_list(out.pop("polygon_json"))
+        return out
+
+    def delete_room(self, room_id: str) -> bool:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+            return cur.rowcount > 0
+
+    def update_furniture(self, furniture_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM furniture WHERE id = ?", (furniture_id,)).fetchone()
+        if not row:
+            return None
+        cur = dict(row)
+        now = _now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE furniture
+                SET room_id = ?, name = ?, furniture_type = ?, aliases_json = ?,
+                    x_m = ?, y_m = ?, width_m = ?, depth_m = ?, height_m = ?,
+                    elevation_m = ?, rotation_deg = ?, color_hex = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    updates.get("room_id", cur["room_id"]),
+                    str(updates.get("name", cur["name"])).strip() or cur["name"],
+                    updates.get("furniture_type", cur["furniture_type"]),
+                    json.dumps(updates["aliases"], ensure_ascii=False)
+                    if "aliases" in updates
+                    else cur["aliases_json"],
+                    float(updates.get("x_m", cur["x_m"])),
+                    float(updates.get("y_m", cur["y_m"])),
+                    float(updates.get("width_m", cur["width_m"])),
+                    float(updates.get("depth_m", cur["depth_m"])),
+                    float(updates.get("height_m", cur["height_m"])),
+                    float(updates.get("elevation_m", cur["elevation_m"])),
+                    float(updates.get("rotation_deg", cur["rotation_deg"])),
+                    updates.get("color_hex", cur["color_hex"]),
+                    now,
+                    furniture_id,
+                ),
+            )
+        out = dict(self.conn.execute("SELECT * FROM furniture WHERE id = ?", (furniture_id,)).fetchone())
+        out["aliases"] = parse_json_list(out.pop("aliases_json"))
+        return out
+
+    def delete_furniture(self, furniture_id: str) -> bool:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM furniture WHERE id = ?", (furniture_id,))
+            return cur.rowcount > 0
+
+    def update_compartment(self, compartment_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM compartments WHERE id = ?", (compartment_id,)).fetchone()
+        if not row:
+            return None
+        cur = dict(row)
+        now = _now_iso()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE compartments
+                SET name = ?, level_index = ?, relative_z_ratio = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(updates.get("name", cur["name"])).strip() or cur["name"],
+                    int(updates.get("level_index", cur["level_index"])),
+                    float(updates.get("relative_z_ratio", cur["relative_z_ratio"])),
+                    now,
+                    compartment_id,
+                ),
+            )
+        return dict(self.conn.execute("SELECT * FROM compartments WHERE id = ?", (compartment_id,)).fetchone())
+
+    def delete_compartment(self, compartment_id: str) -> bool:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM compartments WHERE id = ?", (compartment_id,))
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Photo Snapshots & Manual Annotations
