@@ -8,9 +8,10 @@ const nextConfig: NextConfig = {
   images: {
     unoptimized: true,
   },
-  webpack: (config) => {
-    config.externals = [...(config.externals || []), { canvas: "canvas" }];
-    return config;
+  turbopack: {
+    resolveAlias: {
+      canvas: "./src/lib/empty-canvas.ts",
+    },
   },
   async rewrites() {
     // In local dev without Caddy, proxy /api/*, /dispatch, and /media/* to FastAPI
