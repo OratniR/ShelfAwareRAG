@@ -17,6 +17,10 @@ INTENT_CLASSIFICATION_SYSTEM_PROMPT = """
     ```json
     {"intent": "add", "item_name": "[抽出したアイテム名]", "location": "[抽出した保管場所]"}
     ```
+- 場所移動の場合 (move):
+    ```json
+    {"intent": "move", "item_name": "[抽出したアイテム名]", "location": "[移動先の保管場所]"}
+    ```
 - 削除/消費の場合 (delete):
     ```json
     {"intent": "delete", "item_name": "[抽出したアイテム名]"}
@@ -25,11 +29,12 @@ INTENT_CLASSIFICATION_SYSTEM_PROMPT = """
 </json_schema>
 
 <instructions>
-1.  **意図分類:** 発言内容から intent を 'query', 'add', 'delete' のいずれかに決定します。
+1.  **意図分類:** 発言内容から intent を 'query', 'add', 'move', 'delete' のいずれかに決定します。
     - 'query': 「どこ」「ある？」など
-    - 'add': 「〜に入れた」「〜に置いた」「しまう」など
-    - 'delete': 「捨てた」「ない」「なくなった」など
-2.  **情報抽出:** 意図に応じて `item_name`（必須）と `location`（'add'の場合のみ必須）を抽出します。
+    - 'add': 「〜に入れた」「〜に置いた」「しまう」「買った」など
+    - 'move': 「〜に移した」「〜へ移動した」など
+    - 'delete': 「捨てた」「ない」「なくなった」「使い切った」など
+2.  **情報抽出:** 意図に応じて `item_name`（必須）と `location`（'add'または'move'の場合のみ必須）を抽出します。
 3.  **JSON出力:** 抽出した情報を使って、上記のjson_schemaに定義された形式でJSONオブジェクトを生成します。
 </instructions>
 
@@ -41,6 +46,10 @@ INTENT_CLASSIFICATION_SYSTEM_PROMPT = """
 -   発言：「醤油のストックは押し入れの奥にしまったよ」
     ```json
     {"intent": "add", "item_name": "醤油のストック", "location": "押し入れの奥"}
+    ```
+-   発言：「ハサミをデスクの引き出しに移した」
+    ```json
+    {"intent": "move", "item_name": "ハサミ", "location": "デスクの引き出し"}
     ```
 -   発言：「牛乳なくなった」
     ```json

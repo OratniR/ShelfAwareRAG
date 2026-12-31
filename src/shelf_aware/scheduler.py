@@ -20,7 +20,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from shelf_aware.config import settings
-from shelf_aware.constants import JST
+from shelf_aware.constants import BACKUP_DIR, JST
+from shelf_aware.db.backup import create_online_backup, rotate_backups
 from shelf_aware.estimation import apply_estimation_outcome
 
 if TYPE_CHECKING:
@@ -91,8 +92,42 @@ class BackfillScheduler:
             coalesce=True,
             max_instances=1,
         )
+
+        # 日次オンライン SQLite バックアップ (既定: 毎日 3:30 JST)
+        backup_trigger = CronTrigger(
+            hour=settings.BACKUP_HOUR,
+            minute=settings.BACKUP_MINUTE,
+            timezone=self.timezone,
+        )
+        self.scheduler.add_job(
+            self.run_backup_job,
+            backup_trigger,
+            id="daily_sqlite_backup",
+            replace_existing=True,
+            misfire_grace_time=3600,
+            coalesce=True,
+            max_instances=1,
+        )
         self.scheduler.start()
-        logger.info(f"🕒 Backfill Scheduler started (daily at {settings.BACKFILL_HOUR}:00 {self.timezone})")
+        logger.info(
+            f"🕒 Scheduler started (backfill={settings.BACKFILL_HOUR}:00, "
+            f"backup={settings.BACKUP_HOUR}:{settings.BACKUP_MINUTE:02d} {self.timezone})"
+        )
+
+    def run_backup_job(self):
+        """オンラインSQLiteバックアップを作成し、古い世代をローテーション削除する。"""
+        try:
+            create_online_backup(self.dao.conn, backup_dir=BACKUP_DIR, prefix="inventory_daily")
+            removed = rotate_backups(
+                backup_dir=BACKUP_DIR,
+                prefix="inventory_daily",
+                retain_daily=settings.BACKUP_RETAIN_DAILY,
+                retain_weekly=settings.BACKUP_RETAIN_WEEKLY,
+            )
+            if removed:
+                logger.info(f"Rotated {removed} old SQLite backups.")
+        except Exception as e:
+            logger.error(f"❌ Daily SQLite backup failed: {e}", exc_info=True)
 
     def shutdown(self):
         """アプリ終了時にスケジューラーを止める"""
@@ -127,13 +162,14 @@ class BackfillScheduler:
 
         # 3. Processing Loop
         for item in targets:
-            item_name = item["id"]
+            item_id = item["id"]
+            item_name = item.get("name") or item_id
             try:
                 # Estimatorに self.dao を渡して実行 (Connection共有)
                 outcome = await self.estimator.estimate_expiration(item_name, self.dao)
 
                 # --- 結果の反映 (dispatch経路と共通の処理) ---
-                apply_estimation_outcome(self.dao, item_name, outcome)
+                apply_estimation_outcome(self.dao, item_id, outcome)
 
                 # APIへの配慮（インターバル）
                 await asyncio.sleep(2)

@@ -1,7 +1,7 @@
 [project]
 name = "shelfawarerag"
-version = "0.1.0"
-description = "Add your description here"
+version = "2.0.0"
+description = "Home Digital Twin & Visual Inventory System with Local SLM and Free VLM"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -12,27 +12,22 @@ dependencies = [
 [project.optional-dependencies]
 api = [
     "apscheduler>=3.11.2",
-    "chromadb>=1.2.0",
-    "faiss-cpu>=1.12.0",
     "fastapi>=0.119.0",
     "httpx>=0.28.1",
-    "langchain>=1.0.0",
+    "huggingface-hub>=0.27.0",
     "langfuse>=3.0.0",
     "notion-client>=2.6.0",
+    "numpy>=2.1.0",
+    "onnxruntime>=1.20.1",
     "openai>=2.5.0",
-    "sentence-transformers>=5.1.1",
-    "torch>=2.9.0",
+    "pillow>=11.1.0",
+    "pillow-heif>=0.21.0",
+    "pypdfium2>=4.30.0",
+    "python-multipart>=0.0.20",
+    "tokenizers>=0.21.0",
     "uvicorn>=0.38.0",
 ]
-llm = [
-
-]
-dashboard = [
-    "chromadb>=1.2.0",
-    "sentence-transformers>=5.1.1",
-    "streamlit>=1.52.2",
-]
-
+llm = []
 
 [dependency-groups]
 dev = [
@@ -41,16 +36,6 @@ dev = [
     "pytest-asyncio>=1.3.0",
     "ruff>=0.11.0",
 ]
-
-[tool.uv]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[tool.uv.sources]
-torch = { index = "pytorch-cpu" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -68,6 +53,7 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
+ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/shelf_aware/prompts.py" = ["ALL"]

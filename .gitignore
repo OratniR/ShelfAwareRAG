@@ -21,6 +21,15 @@ data/*.db
 data/*.db-*
 data/*.gguf
 data/models/
+data/media/
+data/backups/
+data/caddy_data/
+
+# Frontend (Next.js PWA)
+web/node_modules/
+web/.next/
+web/out/
+web/.env*.local
 
 # Python Caches
 __pycache__/

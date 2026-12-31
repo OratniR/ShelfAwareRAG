@@ -1,29 +1,40 @@
 services:
-  # Service 1: Our RAG API
+  # Service 1: ShelfAware v2.0 API (FastAPI + SQLite Spatial/FTS5/ONNX + Free VLM Jobs)
   rag-api:
     build:
       context: .
       target: api
     container_name: rag-api
     ports:
-      - "8000:8000"  # Map your Pi's port 8000 to the container's port 8000
+      # Kept exposed for backward-compatible Siri Shortcuts (http://<host>:8000/dispatch)
+      - "8000:8000"
     volumes:
-      # Mount the data directory for ChromaDB and logs
       - ./data:/app/data
       - ./scripts:/app/scripts
       - ./src:/app/src
-    # This is the magic: it tells our API to use the LLM service
     environment:
       - LLM_API_BASE=http://llm-server:8001/v1
-      # llama-serverが実際にロードしているモデル名と揃える（リクエストのmodel指定のズレ防止）
-      - LLM_MODEL=${MODEL_FILENAME:-gemma-2-2b-jpn-it-q2km.gguf}
-      # LLMにJSON出力を強制する: auto(対応していれば使う) / off
+      - LLM_MODEL=${MODEL_FILENAME:-gemma-2-2b-jpn-it-Q4_K_M.gguf}
       - LLM_JSON_MODE=${LLM_JSON_MODE:-auto}
-      # コンテナのタイムゾーン。tzdataを入れずに済むPOSIX形式(JST-9 = UTC+9)を使う。
-      # ログの時刻・登録日時がJSTになる（賞味期限とバックフィル時刻はコード側でJST固定）。
+      - VLM_API_BASE=${VLM_API_BASE:-https://integrate.api.nvidia.com/v1}
+      - VLM_API_KEY=${VLM_API_KEY}
+      - VLM_MODEL=${VLM_MODEL:-auto}
+      - VLM_TIMEOUT_SEC=${VLM_TIMEOUT_SEC:-45.0}
+      - VLM_MAX_RETRIES=${VLM_MAX_RETRIES:-1}
+      - VLM_DAILY_SOFT_LIMIT=${VLM_DAILY_SOFT_LIMIT:-200}
+      - VLM_FALLBACK_API_BASE=${VLM_FALLBACK_API_BASE:-}
+      - VLM_FALLBACK_API_KEY=${VLM_FALLBACK_API_KEY:-}
+      - VLM_FALLBACK_MODEL=${VLM_FALLBACK_MODEL:-}
+      - VLM_FALLBACK_DAILY_LIMIT=${VLM_FALLBACK_DAILY_LIMIT:-45}
+      - ALLOW_TRAINING_TIER_FALLBACK=${ALLOW_TRAINING_TIER_FALLBACK:-false}
+      - TS_DOMAIN=${TS_DOMAIN:-}
       - TZ=${TZ:-JST-9}
       - BACKFILL_HOUR=${BACKFILL_HOUR:-3}
-      - NOTION_API_KEY=${NOTION_API_KEY}           # Reads from .env or host env
+      - BACKFILL_BATCH_SIZE=${BACKFILL_BATCH_SIZE:-5}
+      - MAX_ESTIMATION_ATTEMPTS=${MAX_ESTIMATION_ATTEMPTS:-3}
+      - BACKUP_HOUR=${BACKUP_HOUR:-3}
+      - BACKUP_MINUTE=${BACKUP_MINUTE:-30}
+      - NOTION_API_KEY=${NOTION_API_KEY}
       - NOTION_DATASOURCE_ID=${NOTION_DATASOURCE_ID}
       - BRAVE_API_KEY=${BRAVE_API_KEY}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
@@ -33,45 +44,40 @@ services:
       - PYTHONUNBUFFERED=1
     depends_on:
       llm-server:
-        condition: service_healthy  # モデルロード完了を待つ
+        condition: service_healthy
     restart: unless-stopped
 
+  # Service 2: Local SLM Server (llama.cpp GGUF - $0 lightweight text tasks)
   llm-server:
     build:
       context: .
       target: llm
     container_name: llm-server
-    # C++版 llama-server の引数に変更
     command:
-          - "llama-server"  
-          - "--host"
-          - "0.0.0.0"
-          - "--port"
-          - "8001"
-          - "--model"
-          - "/models/${MODEL_FILENAME}"
-          # --parallel で分割されるため、1スロットあたり ctx-size/parallel になる。
-          # 賞味期限推定のプロンプト(約1000文字)+出力400トークンが収まるよう拡大している。
-          - "--ctx-size"
-          - "${LLM_CTX_SIZE:-8192}"
-          - "--n-gpu-layers"
-          - "0"
-          - "--threads"
-          - "4"
-          - "--parallel"
-          - "${LLM_PARALLEL:-2}"    
-          - "--flash-attn"
-          - "on"
-          - "--cache-type-k" 
-          - "q4_0"
-          - "--cache-type-v"
-          - "q4_0"
-          # - "--chat-template" #JSONが来ない時にparsing errorが出ない様の対策だが、promptでJSONを強制していないので削除
-          # - "chatml"
-          - "--chat-template-kwargs"
-          - "{\"enable_thinking\":false}" 
+      - "llama-server"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8001"
+      - "--model"
+      - "/models/${MODEL_FILENAME:-gemma-2-2b-jpn-it-Q4_K_M.gguf}"
+      - "--ctx-size"
+      - "${LLM_CTX_SIZE:-4096}"
+      - "--n-gpu-layers"
+      - "0"
+      - "--threads"
+      - "4"
+      - "--parallel"
+      - "${LLM_PARALLEL:-1}"
+      - "--flash-attn"
+      - "on"
+      - "--cache-type-k"
+      - "q4_0"
+      - "--cache-type-v"
+      - "q4_0"
+      - "--chat-template-kwargs"
+      - "{\"enable_thinking\":false}"
     volumes:
-      # Mount our local model file into the container
       - ./data/models:/models:ro
     restart: unless-stopped
     healthcheck:
@@ -84,43 +90,50 @@ services:
       memlock:
         soft: -1
         hard: -1
-    # We DO NOT expose any ports. This server is only accessible
-    # from the private network that Docker creates for our app.
 
-  # Service 3: The Streamlit Dashboard
-  dashboard:
+  # Service 3: Mobile-First Next.js PWA (2D/3D Digital Twin + Lightweight Inventory)
+  web:
     build:
-      context: .
-      target: dashboard
-    container_name: dashboard
-    ports:
-      - "8501:8501"
-    volumes:
-      - ./data:/app/data
-      - ./src:/app/src
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: shelf-web
     environment:
-      - PYTHONPATH=/app/src
+      - API_INTERNAL_URL=http://rag-api:8000
       - TZ=${TZ:-JST-9}
-    command: ["uv", "run", "streamlit", "run", "src/shelf_aware/dashboard.py", "--server.port=8501", "--server.address=0.0.0.0"]
     depends_on:
       - rag-api
     restart: unless-stopped
 
-  # Service 4: Benchmark Runner (手動実行用)
-  # 使い方:
-  #   docker compose run --rm benchmark                        # 通常実行
-  #   docker compose run --rm -e UPDATE_BASELINE=1 benchmark   # ベースライン更新
+  # Service 4: Caddy Reverse Proxy (Unified Tailscale HTTPS via host tailscaled.sock)
+  caddy:
+    image: caddy:2.9.1-alpine
+    container_name: shelf-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy_data:/data
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro
+    environment:
+      - TS_DOMAIN=${TS_DOMAIN:-localhost}
+    depends_on:
+      - rag-api
+      - web
+    restart: unless-stopped
+
+  # Service 5: Local SLM Food Classification Benchmark Runner (manual)
   benchmark:
     build:
       context: .
       target: benchmark
     container_name: benchmark
     volumes:
-      - ./tests/benchmark:/app/tests/benchmark  # baseline.json の永続化
+      - ./tests/benchmark:/app/tests/benchmark
       - ./src:/app/src
     environment:
       - LLM_API_BASE=http://llm-server:8001/v1
-      - LLM_MODEL=${LLM_MODEL:-gemma-2-2b-jpn-it-q2km.gguf}
+      - LLM_MODEL=${MODEL_FILENAME:-gemma-2-2b-jpn-it-Q4_K_M.gguf}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
       - LANGFUSE_HOST=${LANGFUSE_HOST:-https://cloud.langfuse.com}
@@ -129,4 +142,4 @@ services:
       llm-server:
         condition: service_healthy
     profiles:
-      - benchmark  # docker compose up では起動しない
+      - benchmark

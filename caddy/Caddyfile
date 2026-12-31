@@ -1,0 +1,27 @@
+# =============================================================
+# Caddy Reverse Proxy for ShelfAware v2.0 (Tailscale Auto HTTPS)
+# Prerequisite:
+#   1. Enable MagicDNS & HTTPS Certificates in Tailscale Admin Console
+#   2. Mount host /var/run/tailscale/tailscaled.sock into caddy container
+#   3. Set TS_DOMAIN=<machine>.<tailnet>.ts.net in .env
+# =============================================================
+
+{$TS_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# FastAPI Backend endpoints & EXIF-stripped WebP media store
+	handle /api/* {
+		reverse_proxy rag-api:8000
+	}
+	handle /dispatch {
+		reverse_proxy rag-api:8000
+	}
+	handle /media/* {
+		reverse_proxy rag-api:8000
+	}
+
+	# Mobile-First Next.js PWA
+	handle {
+		reverse_proxy web:3000
+	}
+}

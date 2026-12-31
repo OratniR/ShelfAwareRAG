@@ -1,91 +1,73 @@
 import json
 import logging
+from typing import Any
 
 from fastapi import BackgroundTasks
 from langfuse import get_client, observe
 from langfuse.openai import OpenAI
 
-from shelf_aware.estimation import (  # Enumをインポート
+from shelf_aware.ai.spatial_resolver import resolve_location_text
+from shelf_aware.ai.vlm_client import VLMClient
+from shelf_aware.estimation import (
     EstimationResult,
+    ExpirationEstimator,
     apply_estimation_outcome,
     update_langfuse,
 )
 
-from . import constants, prompts
-
-# 設定と定数
+from . import prompts
 from .config import settings
 from .constants import STATUS_FINALIZED
-from .database import InventoryDAO  # <--- 追加: DB操作の委譲先
-from .estimation import ExpirationEstimator  # <--- 追加: 賞味期限推定
-
-# 外部連携モジュール
+from .database import InventoryDAO
 from .notion_handler import NotionShoppingListClient
 
 logger = logging.getLogger(__name__)
 
 
-# --- Helper Functions ---
 def extract_json_block(text: str) -> str | None:
-    """Finds the first and last curly brace to extract a JSON block."""
     start_index = text.find("{")
     end_index = text.rfind("}")
-
     if start_index == -1 or end_index == -1 or end_index < start_index:
         logger.error(f"Could not find JSON block in LLM response: {text}")
         return None
-
     return text[start_index : end_index + 1]
 
 
 def current_trace_id() -> str | None:
-    """現在のLangfuseトレースIDを返す（取得できなければNone）。"""
     try:
         return get_client().get_current_trace_id()
     except Exception:
         return None
 
 
-# --- LLM Client Setup ---
-# Intent分類用 (EmbeddingモデルはInventoryDAO内で管理されるためここでは不要)
+# Local SLM client (llama-server)
 llm_client = OpenAI(
     api_key=settings.LLM_API_KEY,
     base_url=settings.LLM_API_BASE,
 )
 
-# --- Background Task Function ---
-# 依存関係(dao, estimator)を持つため、今回はサービスクラス内のメソッドとして呼び出す形をとる
-
 
 @observe(name="run_estimation_task", capture_input=False, capture_output=False)
 async def run_estimation_task(
+    item_id: str,
     item_name: str,
     estimator: ExpirationEstimator,
     dao: InventoryDAO,
     dispatch_trace_id: str | None = None,
 ):
-    """
-    賞味期限推定を実行し、結果に応じてDBを更新する。
-
-    - 失敗は is_estimated=3 として記録される（未処理のまま放置しない）。
-    - estimator/dao はLangfuseに記録しない（BraveのAPIキーとDB接続がトレースに載るため）。
-    """
-    logger.info(f"⏳ Estimating expiration for: {item_name}")
-    update_langfuse("span", input={"item_name": item_name, "dispatch_trace_id": dispatch_trace_id})
+    """Run local-SLM + Brave shelf-life estimation and update SQLite."""
+    logger.info(f"⏳ Estimating expiration for: {item_name} (id={item_id})")
+    update_langfuse("span", input={"item_id": item_id, "item_name": item_name, "dispatch_trace_id": dispatch_trace_id})
 
     try:
-        # 既に推定が確定しているアイテムは再推定しない（Piの限られたAPIクォータの節約）
-        current = dao.get_item(item_name)
+        current = dao.get_item(item_id)
         if current and current.get("is_estimated") in STATUS_FINALIZED:
             logger.info(f"⏭️ Already finalized (status={current['is_estimated']}): {item_name}")
             update_langfuse("span", output={"status": "already_finalized", "is_estimated": current["is_estimated"]})
             return
 
-        # 結果セットを取得
         outcome = await estimator.estimate_expiration(item_name, dao)
-
-        # 結果をDBへ反映（dispatch / バックフィル / 手動スクリプトで共通の処理）
-        apply_estimation_outcome(dao, item_name, outcome)
+        apply_estimation_outcome(dao, item_id, outcome)
 
         update_langfuse("span", output=outcome.as_dict())
         if outcome.status == EstimationResult.ERROR:
@@ -97,19 +79,18 @@ async def run_estimation_task(
 
 
 class RAGService:
-    def __init__(self):
-        # 全てのデータ操作はDAO経由で行うことで、SQLiteとChromaの整合性を保つ
-        self.dao = InventoryDAO()
+    def __init__(self, use_embeddings: bool = True):
+        self.dao = InventoryDAO(use_embeddings=use_embeddings)
         self.list_client = NotionShoppingListClient()
         self.estimator = ExpirationEstimator()
-        logger.info("RAGService initialized with DAO and Estimator.")
+        self.vlm_client = VLMClient(dao=self.dao)
+        logger.info("RAGService v2 initialized with SQLite Spatial/RRF DAO, Local SLM Estimator, and Free VLM Client.")
 
     @observe()
-    def classify_intent(self, text: str) -> dict:
-        """Uses the LLM to classify the user's intent."""
+    def classify_intent(self, text: str) -> dict[str, Any]:
+        """Classify user intent via local SLM (llama-server)."""
         logger.debug(f"Classifying intent for: '{text}'")
-        system_prompt = prompts.INTENT_CLASSIFICATION_SYSTEM_PROMPT
-        combined_prompt = f"{system_prompt}\n\n---\n\nユーザーの発言:\n{text}"
+        combined_prompt = f"{prompts.INTENT_CLASSIFICATION_SYSTEM_PROMPT}\n\n---\n\nユーザーの発言:\n{text}"
 
         try:
             response = llm_client.chat.completions.create(
@@ -117,87 +98,79 @@ class RAGService:
                 response_format={"type": "json_object"},
                 messages=[{"role": "user", "content": combined_prompt}],
                 temperature=0.1,
-                max_tokens=30,
+                max_tokens=48,
             )
-            raw_response_text = response.choices[0].message.content
-            logger.debug(f"Raw LLM response (for intent): {raw_response_text}")
-
+            raw_response_text = response.choices[0].message.content or ""
             json_block = extract_json_block(raw_response_text)
             if not json_block:
                 return {"intent": "unknown", "item_name": "unknown"}
-
             return json.loads(json_block)
         except Exception as e:
             logger.error(f"Intent classification failed: {e}", exc_info=True)
             return {"intent": "unknown", "item_name": "unknown"}
 
     @observe()
-    def add(self, item_name: str, location: str, background_tasks: BackgroundTasks):
-        """Adds item to SQLite & Chroma (via DAO), then triggers Estimation & Notion sync."""
-        logger.info(f"Adding/updating item: '{item_name}' at '{location}'")
+    def add(self, item_name: str, location: str, background_tasks: BackgroundTasks) -> dict[str, Any]:
+        """Add/update item with spatial entity resolution, Notion sync, and local shelf-life estimation."""
+        match = resolve_location_text(self.dao.conn, location)
+        item = self.dao.add_or_update_item(
+            item_name,
+            location,
+            room_id=match.room_id,
+            furniture_id=match.furniture_id,
+            compartment_id=match.compartment_id,
+        )
 
-        # 1. DB更新 (SQLite + ChromaDB) - DAOに一任
-        self.dao.add_or_update_item(item_name, location)
-        logger.debug(f"DAO add_or_update complete for '{item_name}'")
-
-        # 2. Notion同期 (非同期)
         if self.list_client.is_active():
-            logger.info(f"Scheduling Notion check for '{item_name}'")
             background_tasks.add_task(self.list_client.remove_item, item_name)
 
-        # 3. 賞味期限推定 (非同期) - 新機能
-        #    依存オブジェクト(estimator, dao)を渡して実行
-        #    BackgroundTaskは別トレースになるため、元の /dispatch のトレースIDを渡して追跡可能にする
-        background_tasks.add_task(run_estimation_task, item_name, self.estimator, self.dao, current_trace_id())
+        background_tasks.add_task(
+            run_estimation_task,
+            item["id"],
+            item["name"],
+            self.estimator,
+            self.dao,
+            current_trace_id(),
+        )
+        return {"item": item, "location_path": match.matched_path}
 
     @observe()
-    def delete(self, item_name: str, background_tasks: BackgroundTasks):
-        """Deletes item from SQLite (sync) & Chroma (async via BackgroundTasks), then syncs Notion."""
-        logger.info(f"Deleting item: '{item_name}'")
+    def move(self, item_name: str, location: str) -> dict[str, Any] | None:
+        """Move item to a new spatial location without resetting expiry."""
+        match = resolve_location_text(self.dao.conn, location)
+        moved = self.dao.move_item(
+            item_name,
+            location=location,
+            room_id=match.room_id,
+            furniture_id=match.furniture_id,
+            compartment_id=match.compartment_id,
+        )
+        if not moved:
+            return None
+        return {"item": moved, "location_path": match.matched_path}
 
-        # 1. Pending登録 (同期) — ChromaDB削除の受付証
-        self.dao.add_pending_deletion(item_name)
-
-        # 2. SQLite削除 (同期・高速)
-        self.dao.delete_item_from_sqlite(item_name)
-        logger.debug(f"SQLite delete complete for '{item_name}'")
-
-        # 3. ChromaDB削除 + pending解消 (非同期・重い処理)
-        background_tasks.add_task(self.dao.delete_item_from_chroma_with_cleanup, item_name)
-
-        # 4. Notion同期 (非同期)
+    @observe()
+    def delete(self, item_name: str, background_tasks: BackgroundTasks) -> dict[str, Any] | None:
+        """Delete item from SQLite and sync Notion shopping list."""
+        deleted = self.dao.delete_item(item_name)
         if self.list_client.is_active():
             try:
-                logger.info(f"Scheduling Notion addition for '{item_name}'")
                 background_tasks.add_task(self.list_client.add_item, item_name)
             except Exception as e:
                 logger.error(f"Error scheduling Notion addition: {e}")
+        return deleted
 
     @observe()
-    def ask(self, item_name: str) -> str:
-        """Asks where an item is using ChromaDB (accessed via DAO)."""
-        logger.debug(f"Querying for: '{item_name}'")
+    def ask(self, item_name: str) -> tuple[str, dict[str, Any] | None]:
+        """Hybrid search (1-2 char lexical + FTS5 trigram + ONNX vector RRF) for Siri."""
+        hits = self.dao.search_repo.search(item_name, limit=3)
+        if not hits:
+            return f"「{item_name}」に関する情報は見つかりませんでした。", None
 
-        # DAOが保持しているcollectionを使って検索
-        results = self.dao.collection.query(query_texts=[item_name], n_results=1, include=["distances", "metadatas"])
-        logger.debug(f"ChromaDB results: {results}")
-
-        if not results["ids"] or not results["ids"][0]:
-            return f"「{item_name}」に関する情報は見つかりませんでした。"
-
-        # 類似度チェック
-        distance = results["distances"][0][0]
-        similarity = 1 - distance
-        threshold = constants.SIMILARITY_THRESHOLD
-
-        if similarity < threshold:
-            logger.warning(f"Similarity {similarity:.2f} < threshold {threshold} for '{item_name}'")
-            return f"「{item_name}」に関する情報は見つかりませんでした。"
-
-        location = results["metadatas"][0][0]["location"]
-        found_item = results["ids"][0][0]
-
-        # 将来的にはここで「賞味期限」も返答に含めることが可能
-        # expiry = self.dao.get_item(found_item).get('expiry_date') ...
-
-        return f"「{found_item}」は{location}にあります。"
+        top = hits[0]
+        loc_path = top["location_path"]
+        qty = int(top.get("quantity") or 1)
+        qty_str = f"（{qty}{top.get('quantity_unit') or '個'}）" if qty > 1 else ""
+        expiry_str = f" 期限は{top['expiry_date']}です。" if top.get("expiry_date") else ""
+        answer = f"「{top['name']}」{qty_str}は{loc_path}にあります。{expiry_str}"
+        return answer, top
