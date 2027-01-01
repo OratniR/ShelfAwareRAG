@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import re
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
 from openai import OpenAI
+from PIL import Image
 from pydantic import BaseModel, ValidationError
 
 from shelf_aware.config import settings
@@ -35,6 +37,46 @@ VISION_KEYWORDS = ("vision", "-vl", "vl-", "kimi", "gemma-3", "gemma-4", "omni",
 EXCLUDED_KEYWORDS = ("embed", "guard", "decision", "rerank", "reward")
 TRAINING_TIER_HOSTS = ("generativelanguage.googleapis.com",)
 _FENCE_RE = re.compile(r"```(?:json)?", re.IGNORECASE)
+DEFAULT_VLM_MAX_IMAGE_BYTES = 170_000
+DEFAULT_RETRY_BACKOFF_SEC: tuple[float, ...] = (2.0, 5.0, 10.0)
+
+
+def encode_vlm_jpeg_data_uri(image_path: Path, max_bytes: int = DEFAULT_VLM_MAX_IMAGE_BYTES) -> str:
+    """Convert EXIF-stripped image to JPEG <= max_bytes (aspect-ratio preserved) for NVIDIA NIM compatibility."""
+    with Image.open(image_path) as src:
+        img = src.convert("RGB")
+        # Rebuild pixel-only image to guarantee zero EXIF/metadata
+        clean = Image.new("RGB", img.size)
+        clean.paste(img)
+
+    best_bytes = b""
+    cur = clean
+    for _ in range(4):
+        for quality in (82, 72, 62, 52):
+            buf = io.BytesIO()
+            cur.save(buf, format="JPEG", quality=quality, optimize=True)
+            best_bytes = buf.getvalue()
+            if len(best_bytes) <= max_bytes:
+                b64 = base64.b64encode(best_bytes).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+        w, h = cur.size
+        if max(w, h) <= 512:
+            break
+        cur = cur.resize((max(1, int(w * 0.8)), max(1, int(h * 0.8))), Image.Resampling.LANCZOS)
+
+    b64 = base64.b64encode(best_bytes).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def is_retryable_api_error(err: Exception) -> bool:
+    status_code = getattr(err, "status_code", None)
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    msg = str(err).lower()
+    return any(
+        token in msg
+        for token in ("503", "429", "temporarily unavailable", "rate limit", "timed out", "connection error")
+    )
 
 
 class VLMError(RuntimeError):
@@ -67,8 +109,13 @@ def extract_json_dict(raw: str) -> dict[str, Any] | None:
 
 
 class VLMClient:
-    def __init__(self, dao: "InventoryDAO | None" = None):
+    def __init__(
+        self,
+        dao: "InventoryDAO | None" = None,
+        retry_backoff_sec: tuple[float, ...] = DEFAULT_RETRY_BACKOFF_SEC,
+    ):
         self.dao = dao
+        self.retry_backoff_sec = retry_backoff_sec
         self._cached_models: list[str] = []
         self._cache_expires_at: float = 0.0
         self._resolved_model: str | None = None
@@ -189,9 +236,7 @@ class VLMClient:
         if not self.is_configured():
             raise VLMError("VLM_API_KEY is not configured. Use local-only mode or set VLM_API_KEY in .env.")
 
-        img_bytes = image_path.read_bytes()
-        b64 = base64.b64encode(img_bytes).decode("ascii")
-        data_uri = f"data:image/webp;base64,{b64}"
+        data_uri = encode_vlm_jpeg_data_uri(image_path)
 
         base_messages: list[dict[str, Any]] = [
             {
@@ -220,7 +265,7 @@ class VLMClient:
                     "vlm_fallback",
                     settings.VLM_FALLBACK_API_BASE,
                     settings.VLM_FALLBACK_API_KEY,
-                    settings.VLM_FALLBACK_MODEL or "openrouter/free",
+                    settings.VLM_FALLBACK_MODEL or "nvidia/nemotron-3.5-super-vl:free",
                     settings.VLM_FALLBACK_DAILY_LIMIT,
                 )
             )
@@ -233,15 +278,39 @@ class VLMClient:
                 continue
 
             messages = list(base_messages)
-            for attempt in range(1 + max(0, settings.VLM_MAX_RETRIES)):
+            schema_attempts = 1 + max(0, settings.VLM_MAX_RETRIES)
+            for attempt in range(schema_attempts):
+                raw = ""
+                api_succeeded = False
+                for retry_idx in range(len(self.retry_backoff_sec) + 1):
+                    try:
+                        raw = self._call_provider(
+                            api_base=api_base,
+                            api_key=api_key,
+                            model=model_id,
+                            messages=messages,
+                            max_tokens=max_tokens,
+                        )
+                        api_succeeded = True
+                        break
+                    except Exception as api_err:
+                        last_err = api_err
+                        if retry_idx < len(self.retry_backoff_sec) and is_retryable_api_error(api_err):
+                            delay = self.retry_backoff_sec[retry_idx]
+                            logger.warning(
+                                f"VLM {svc_name} ({model_id}) transient error (attempt {retry_idx + 1}), "
+                                f"retrying in {delay}s: {api_err}"
+                            )
+                            if delay > 0:
+                                time.sleep(delay)
+                            continue
+                        logger.warning(f"VLM provider {svc_name} ({model_id}) failed: {api_err}")
+                        break
+
+                if not api_succeeded:
+                    break
+
                 try:
-                    raw = self._call_provider(
-                        api_base=api_base,
-                        api_key=api_key,
-                        model=model_id,
-                        messages=messages,
-                        max_tokens=max_tokens,
-                    )
                     parsed = extract_json_dict(raw)
                     if parsed is None:
                         raise ValueError("Response did not contain a valid JSON object.")
@@ -250,10 +319,12 @@ class VLMClient:
                 except (ValueError, ValidationError) as parse_err:
                     last_err = parse_err
                     if attempt < settings.VLM_MAX_RETRIES:
-                        logger.warning(f"VLM schema validation failed on attempt {attempt + 1}, retrying once: {parse_err}")
+                        logger.warning(
+                            f"VLM schema validation failed on attempt {attempt + 1}, retrying once: {parse_err}"
+                        )
                         messages = [
                             *base_messages,
-                            {"role": "assistant", "content": raw if "raw" in locals() else ""},
+                            {"role": "assistant", "content": raw},
                             {
                                 "role": "user",
                                 "content": (
@@ -263,10 +334,6 @@ class VLMClient:
                             },
                         ]
                         continue
-                    break
-                except Exception as api_err:
-                    last_err = api_err
-                    logger.warning(f"VLM provider {svc_name} ({model_id}) failed: {api_err}")
                     break
 
         raise VLMError(f"All VLM providers failed: {last_err}")
