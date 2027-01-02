@@ -211,7 +211,8 @@ class VLMClient:
             "temperature": 0.0,
             "max_tokens": max_tokens,
         }
-        if "openrouter.ai" in api_base.lower():
+        is_openrouter_free = model.endswith(":free") or model == "openrouter/free"
+        if "openrouter.ai" in api_base.lower() and not is_openrouter_free and not settings.ALLOW_TRAINING_TIER_FALLBACK:
             kwargs["extra_body"] = {"provider": {"data_collection": "deny"}}
 
         resp = client.chat.completions.create(**kwargs)
